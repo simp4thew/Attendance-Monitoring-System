@@ -1,0 +1,238 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Global Primitives & Identity Helpers
+    // ---------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'juneljhong@gmail.com'
+      );
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // ---------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // ---------------------------------------------------------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'department', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'department', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.department is string && data.department.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCourse(data) {
+      return data.keys().hasAll(['code', 'title', 'schedule', 'room', 'semester', 'instructorName', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['code', 'title', 'schedule', 'room', 'semester', 'instructorName', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.code is string && data.code.size() >= 2 && data.code.size() <= 24 && data.code.matches('^[A-Za-z0-9\\-\\s]+$') &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 120 &&
+        data.schedule is string && data.schedule.size() >= 2 && data.schedule.size() <= 80 &&
+        data.room is string && data.room.size() >= 1 && data.room.size() <= 60 &&
+        data.semester is string && data.semester.size() >= 2 && data.semester.size() <= 40 &&
+        data.instructorName is string && data.instructorName.size() >= 2 && data.instructorName.size() <= 80 &&
+        isValidId(data.ownerId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudent(data) {
+      return data.keys().hasAll(['studentNumber', 'fullName', 'email', 'courseId', 'section', 'status', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['studentNumber', 'fullName', 'email', 'courseId', 'section', 'status', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.studentNumber is string && data.studentNumber.size() >= 3 && data.studentNumber.size() <= 32 && data.studentNumber.matches('^[A-Za-z0-9\\-]+$') &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        isValidId(data.courseId) &&
+        data.section is string && data.section.size() >= 1 && data.section.size() <= 40 &&
+        data.status is string && data.status in ['active', 'inactive'] &&
+        isValidId(data.ownerId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll(['courseId', 'studentId', 'studentNumber', 'studentName', 'date', 'status', 'remarks', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['courseId', 'studentId', 'studentNumber', 'studentName', 'date', 'status', 'remarks', 'ownerId', 'createdAt', 'updatedAt']) &&
+        isValidId(data.courseId) &&
+        isValidId(data.studentId) &&
+        data.studentNumber is string && data.studentNumber.size() >= 3 && data.studentNumber.size() <= 32 && data.studentNumber.matches('^[A-Za-z0-9\\-]+$') &&
+        data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 100 &&
+        data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.status is string && data.status in ['present', 'late', 'absent', 'excused'] &&
+        data.remarks is string && data.remarks.size() <= 240 &&
+        isValidId(data.ownerId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ---------------------------------------------------------
+    // Relational Ownership Helpers
+    // ---------------------------------------------------------
+    function courseBelongsToOwner(courseId, ownerId) {
+      return exists(/databases/$(database)/documents/courses/$(courseId)) &&
+        get(/databases/$(database)/documents/courses/$(courseId)).data.ownerId == ownerId;
+    }
+
+    function studentBelongsToOwner(studentId, ownerId) {
+      return exists(/databases/$(database)/documents/students/$(studentId)) &&
+        get(/databases/$(database)/documents/students/$(studentId)).data.ownerId == ownerId;
+    }
+
+    // ---------------------------------------------------------
+    // Collection: /users/{userId} (PII Isolated)
+    // ---------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        (isOwner(userId) || isAdmin()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'department', 'updatedAt']);
+
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // Collection: /courses/{courseId}
+    // ---------------------------------------------------------
+    match /courses/{courseId} {
+      allow get: if isSignedIn() && isValidId(courseId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(courseId) &&
+        isValidCourse(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(courseId) &&
+        isValidCourse(incoming()) &&
+        (isOwner(existing().ownerId) || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['code', 'title', 'schedule', 'room', 'semester', 'instructorName', 'updatedAt'])
+        );
+
+      allow delete: if isVerified() && isValidId(courseId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    // ---------------------------------------------------------
+    // Collection: /students/{studentId}
+    // ---------------------------------------------------------
+    match /students/{studentId} {
+      allow get: if isSignedIn() && isValidId(studentId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(studentId) &&
+        isValidStudent(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        courseBelongsToOwner(incoming().courseId, request.auth.uid);
+
+      allow update: if isVerified() &&
+        isValidId(studentId) &&
+        isValidStudent(incoming()) &&
+        (isOwner(existing().ownerId) || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        courseBelongsToOwner(incoming().courseId, existing().ownerId) &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['studentNumber', 'fullName', 'email', 'courseId', 'section', 'status', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        );
+
+      allow delete: if isVerified() && isValidId(studentId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    // ---------------------------------------------------------
+    // Collection: /attendance/{recordId}
+    // ---------------------------------------------------------
+    match /attendance/{recordId} {
+      allow get: if isSignedIn() && isValidId(recordId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(recordId) &&
+        isValidAttendance(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        courseBelongsToOwner(incoming().courseId, request.auth.uid) &&
+        studentBelongsToOwner(incoming().studentId, request.auth.uid);
+
+      allow update: if isVerified() &&
+        isValidId(recordId) &&
+        isValidAttendance(incoming()) &&
+        (isOwner(existing().ownerId) || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().courseId == existing().courseId &&
+        incoming().studentId == existing().studentId &&
+        incoming().date == existing().date &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'remarks', 'studentNumber', 'studentName', 'updatedAt'])
+        );
+
+      allow delete: if isVerified() && isValidId(recordId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+  }
+}
